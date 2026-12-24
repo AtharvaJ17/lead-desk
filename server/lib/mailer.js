@@ -1,10 +1,18 @@
-// In production this calls the email provider. Locally it writes to the outbox table,
-// with a short delay to behave like a network call.
+// Record outgoing mail in the local outbox.
 export function createMailer(db, { delayMs = 25 } = {}) {
+  function enqueue({ to, subject, body }) {
+    db.prepare(`
+      INSERT INTO outbox (to_addr, subject, body)
+      VALUES (?, ?, ?)
+    `).run(to, subject, body);
+  }
+
   return {
-    async send({ to, subject, body }) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      db.prepare('INSERT INTO outbox (to_addr, subject, body) VALUES (?, ?, ?)').run(to, subject, body);
+    enqueue,
+
+    async send(message) {
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      enqueue(message);
     },
   };
 }

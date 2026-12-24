@@ -29,24 +29,90 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   });
 
   // Public enquiry form.
-  app.post('/api/leads', async (req, res) => {
+  app.post('/api/leads', (req, res) => {
     const { name, email, phone, message, team, submission_id } = req.body ?? {};
+
     if (!name?.trim() || !email?.includes('@') || !message?.trim()) {
-      return res.status(400).json({ error: 'Name, a valid email and a message are required' });
+      return res.status(400).json({
+        error: 'Name, a valid email and a message are required'
+      });
     }
+
+    if (submission_id != null &&
+        (typeof submission_id !== 'string' || !submission_id.trim())) {
+      return res.status(400).json({
+        error: 'Invalid submission ID'
+      });
+    }
+
     const leadTeam = TEAMS.includes(team) ? team : 'sales';
+    const submissionId = submission_id?.trim() ?? null;
 
-    await mailer.send({
-      to: email,
-      subject: 'Thanks for your enquiry',
-      body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
-    });
+    let transactionStarted = false;
 
-    const result = db
-      .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      transactionStarted = true;
 
-    res.status(201).json({ id: Number(result.lastInsertRowid) });
+      if (submissionId !== null) {
+        const existing = db.prepare(`
+          SELECT lead_id
+          FROM submission_keys
+          WHERE submission_id = ?
+        `).get(submissionId);
+
+        if (existing) {
+          db.exec('COMMIT');
+          transactionStarted = false;
+
+          return res.status(200).json({
+            id: existing.lead_id
+          });
+        }
+      }
+
+      const result = db.prepare(`
+        INSERT INTO leads
+        (name, email, phone, message, team, submission_id)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(
+        name.trim(),
+        email.trim(),
+        phone ?? null,
+        message.trim(),
+        leadTeam,
+        submissionId
+      );
+
+      const leadId = Number(result.lastInsertRowid);
+
+      if (submissionId !== null) {
+        db.prepare(`
+          INSERT INTO submission_keys (submission_id, lead_id)
+          VALUES (?, ?)
+        `).run(submissionId, leadId);
+      }
+
+      mailer.enqueue({
+        to: email.trim(),
+        subject: 'Thanks for your enquiry',
+        body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`
+      });
+
+      db.exec('COMMIT');
+      transactionStarted = false;
+
+      return res.status(201).json({ id: leadId });
+
+    } catch (error) {
+      if (transactionStarted) {
+        db.exec('ROLLBACK');
+      }
+
+      return res.status(500).json({
+        error: 'Unable to process enquiry'
+      });
+    }
   });
 
   app.get('/api/stats', (req, res) => {
